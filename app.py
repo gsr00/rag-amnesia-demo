@@ -3,7 +3,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 # ----------------------------
 # Simple retrieval (keyword overlap)
@@ -56,6 +56,16 @@ def retrieve_top_k(query: str, chunks: List[str], k: int = 8) -> List[Tuple[int,
 
 MEMORY_FILE = "memory.json"
 
+def reset_memory_file() -> bool:
+    """
+    Deletes external memory to demonstrate that persistence is outside the model.
+    Returns True if a file was deleted, False otherwise.
+    """
+    if os.path.exists(MEMORY_FILE):
+        os.remove(MEMORY_FILE)
+        return True
+    return False
+
 def load_memory() -> dict:
     if not os.path.exists(MEMORY_FILE):
         return {}
@@ -82,19 +92,32 @@ def llm_echo(question: str, evidence_text: str) -> str:
         preview = preview[:600].rstrip() + "\n..."
     return "Answer (using provided evidence):\n" + preview
 
-def llm_extract(question: str, evidence_text: str) -> str:
+def llm_extract(question: str, evidence_text: str) -> Dict[str, Optional[str]]:
     """
     Deterministic extractor for simple 'who/owner/responsible' style questions.
+
+    Returns:
+      {
+        "answer": <string>,
+        "matched": <the matched evidence snippet/line, or None>
+      }
+
     Still proves: no evidence -> no answer; evidence -> answer; remove evidence -> degrade.
     """
     if not evidence_text.strip():
-        return "I don't have enough evidence to answer that from the provided material."
+        return {
+            "answer": "I don't have enough evidence to answer that from the provided material.",
+            "matched": None,
+        }
 
     q = question.lower()
 
     # Target responsibility/ownership phrases, common in policies/handbooks.
     patterns = [
-        r"The\s+([A-Z][A-Za-z\s\-]+)\s+has\s+overall\s+responsibility\s+for\s+this\s+Employee\s+Handbook"
+        # Highly specific pattern (matches: "The Chief Executive has overall responsibility for this Employee Handbook")
+        r"The\s+([A-Z][A-Za-z\s\-]+)\s+has\s+overall\s+responsibility\s+for\s+this\s+Employee\s+Handbook",
+
+        # More general patterns
         r"overall responsibility.*?(?:is|lies with)\s+([A-Z][A-Za-z &,\-]+)",
         r"([A-Z][A-Za-z &,\-]+)\s+(?:has|have)\s+overall responsibility",
         r"(?:responsible for|responsibility for).*?(?:is|lies with)\s+([A-Z][A-Za-z &,\-]+)",
@@ -108,18 +131,32 @@ def llm_extract(question: str, evidence_text: str) -> str:
         for pat in patterns:
             m = re.search(pat, evidence_text, flags=re.IGNORECASE | re.DOTALL)
             if m:
-                return f"Answer (from evidence): {m.group(1).strip()}"
+                # Also return the exact matched snippet for transparency
+                snippet = m.group(0)
+                # Keep snippet readable (collapse whitespace)
+                snippet = re.sub(r"\s+", " ", snippet).strip()
+                return {
+                    "answer": f"Answer (from evidence): {m.group(1).strip()}",
+                    "matched": snippet,
+                }
 
         # Fallback: return the first line containing "responsib"
         for line in evidence_text.splitlines():
             if "responsib" in line.lower():
-                return f"Answer (from evidence line): {line.strip()}"
+                return {
+                    "answer": f"Answer (from evidence line): {line.strip()}",
+                    "matched": line.strip(),
+                }
 
-        return "Not found in the provided evidence."
+        return {
+            "answer": "Not found in the provided evidence.",
+            "matched": None,
+        }
 
     # Generic fallback: first 2 sentences
     sentences = re.split(r"(?<=[.!?])\s+", evidence_text.strip())
-    return "Answer (from evidence): " + " ".join(sentences[:2]).strip()
+    ans = "Answer (from evidence): " + " ".join(sentences[:2]).strip()
+    return {"answer": ans, "matched": None}
 
 # ----------------------------
 # Runner
@@ -132,6 +169,7 @@ class RunConfig:
     answer_mode: str
     k: int
     chunk_chars: int
+    show_evidence_lines: bool
 
 def run_once(question: str, manual_text: str, cfg: RunConfig) -> None:
     chunks = chunk_text(manual_text, max_chars=cfg.chunk_chars)
@@ -175,7 +213,11 @@ def run_once(question: str, manual_text: str, cfg: RunConfig) -> None:
 
     print("\n--- Model output ---")
     if cfg.answer_mode == "extract":
-        print(llm_extract(question, evidence))
+        result = llm_extract(question, evidence)
+        print(result["answer"])
+        if cfg.show_evidence_lines and result.get("matched"):
+            print("\n--- Matched evidence (transparency) ---")
+            print(result["matched"])
     else:
         print(llm_echo(question, evidence))
 
@@ -184,12 +226,21 @@ def main() -> None:
     parser.add_argument("--mode", choices=["no-rag", "rag"], default="no-rag", help="Toggle retrieval on/off.")
     parser.add_argument("--answer", choices=["echo", "extract"], default="echo", help="Echo evidence or deterministically extract simple answers from evidence.")
     parser.add_argument("--memory", action="store_true", help="Enable external JSON memory (persistence outside the model).")
+    parser.add_argument("--reset-memory", action="store_true", help="Delete memory.json at startup (shows persistence is external).")
+    parser.add_argument("--show-evidence-lines", action="store_true", help="Print the exact evidence snippet/line matched by the extractor.")
     parser.add_argument("--k", type=int, default=8, help="Top-K chunks to consider.")
     parser.add_argument("--chunk-chars", type=int, default=450, help="Approx chunk size in characters.")
     args = parser.parse_args()
 
     if not os.path.exists("manual.txt"):
         raise FileNotFoundError("manual.txt not found in the current directory.")
+
+    if args.reset_memory:
+        deleted = reset_memory_file()
+        if deleted:
+            print("[startup] memory.json deleted (external memory reset).")
+        else:
+            print("[startup] memory.json not found (nothing to reset).")
 
     with open("manual.txt", "r", encoding="utf-8") as f:
         manual = f.read()
@@ -202,6 +253,7 @@ def main() -> None:
         answer_mode=args.answer,
         k=args.k,
         chunk_chars=args.chunk_chars,
+        show_evidence_lines=args.show_evidence_lines,
     )
 
     run_once(question, manual, cfg)
